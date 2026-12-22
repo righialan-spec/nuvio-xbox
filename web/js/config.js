@@ -8,14 +8,19 @@
 //   };
 
 const config = {
-  /** The Nuvio server this build signs in to without any setup, or null. */
-  officialServer: null,
+  /** The Nuvio server this build signs in to without any setup. */
+  officialServer: {
+    backendUrl: 'https://api.nuvio.tv',
+    publishableKey: 'sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN',
+  },
+
   /** A TMDB key to use when the user hasn't entered their own. */
   tmdbApiKey: '',
+
   /**
    * The Trakt API app this build signs in with ({ clientId, clientSecret }, from
-   * trakt.tv/oauth/applications), or null to ask for one in Settings. apiUrl only changes for
-   * testing against tools/dev-trakt-server.mjs.
+   * trakt.tv/oauth/applications), or null to ask for one in Settings.
+   * apiUrl only changes for testing against tools/dev-trakt-server.mjs.
    */
   trakt: null,
 };
