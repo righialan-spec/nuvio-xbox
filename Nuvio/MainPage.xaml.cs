@@ -72,6 +72,7 @@ namespace Nuvio
         internal NavigationService Navigation { get; private set; }
         internal PlayerService PlayerService { get; private set; }
         internal DebridService Debrid { get; private set; }
+        internal AccountService Account { get; private set; }
 
         internal FocusCoordinator Coordinator { get { return _coordinator; } }
 
@@ -282,6 +283,7 @@ namespace Nuvio
             Navigation = new NavigationService(ContentFrame, Settings);
             PlayerService = new PlayerService(_player, Settings);
             Debrid = new DebridService(Settings);
+            Account = new AccountService(Store, Stremio, Library, Progress);
             _router = new NativeInputRouter(this, ContentFrame, Navigation);
             // Phase 2: construct the coordinator next to the router (router
             // first — the coordinator owns row/edge moves itself now and
@@ -317,6 +319,7 @@ namespace Nuvio
             Navigation.NavigateHome();
             // Manifests refresh in the background; Home already shows cached catalogs meanwhile.
             _ = Stremio.RefreshStaleManifestsAsync();
+            _ = Account.InitAsync();
             CreateVideoView();
         }
 
