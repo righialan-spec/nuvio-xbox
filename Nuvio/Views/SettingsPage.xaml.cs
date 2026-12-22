@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Nuvio.Bridge;
 using Nuvio.Core;
@@ -12,6 +13,7 @@ using Nuvio.ViewModels;
 using Windows.ApplicationModel.Resources;
 using Windows.System;
 using Windows.UI;
+using Windows.UI.Core;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Input;
@@ -41,6 +43,7 @@ namespace Nuvio.Views
     internal sealed partial class SettingsPage : FocusablePage
     {
         private readonly SettingsViewModel _viewModel;
+        private readonly AccountService _account;
         private readonly ResourceLoader _strings = ResourceLoader.GetForViewIndependentUse("Resources");
         private string _section = string.Empty;
         private Button _firstFocusTarget;
@@ -51,6 +54,8 @@ namespace Nuvio.Views
             NavigationCacheMode = Windows.UI.Xaml.Navigation.NavigationCacheMode.Disabled;
             var shell = MainPage.Current;
             _viewModel = new SettingsViewModel(shell.Stremio, shell.Debrid, shell.Settings, shell.Navigation);
+            _account = shell.Account;
+            if (_account != null) _account.AccountChanged += OnAccountChanged;
             ApplyFlowDirection(AppSettings.EffectiveIsRightToLeft());
             Loaded += (s, e) => ApplyFlowDirection(AppSettings.EffectiveIsRightToLeft());
             _viewModel.AddonsChanged += OnViewModelAddonsChanged;
@@ -87,6 +92,7 @@ namespace Nuvio.Views
             base.OnNavigatedFrom(e);
             _viewModel.AddonsChanged -= OnViewModelAddonsChanged;
             _viewModel.DebridChanged -= OnViewModelDebridChanged;
+            if (_account != null) _account.AccountChanged -= OnAccountChanged;
             _viewModel.Close();
         }
 
@@ -135,13 +141,14 @@ namespace Nuvio.Views
                 if (key == "addons|reset") return ResetAddonsButton.Focus(FocusState.Programmatic);
                 return false;
             }
-            if (_section == "debrid" || _section == "playback")
+            if (_section == "debrid" || _section == "playback" || _section == "account")
             {
-                // One shared branch for both sections, through the same local:
+                // One shared branch for these sections, through the same local:
                 // the focus guard (tools/check-focus-guard.py) allowlists every
                 // focus call site by (method, receiver), so a second focus call
                 // here would fail it. The host is what differs per section.
-                var debridButton = FindButtonByTag(_section == "playback" ? PlaybackHost : DebridHost, key);
+                var host = _section == "playback" ? PlaybackHost : (_section == "account" ? AccountHost : DebridHost);
+                var debridButton = FindButtonByTag(host, key);
                 return debridButton != null && debridButton.Focus(FocusState.Programmatic);
             }
             return false;
@@ -163,16 +170,32 @@ namespace Nuvio.Views
             if (_section == "debrid") RenderDebrid();
         }
 
+        private void OnAccountChanged(object sender, EventArgs e)
+        {
+            var _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+            {
+                if (_section == "account") RenderAccount();
+            });
+        }
+
         // ---------- Sections ----------
 
         private void ShowSection()
         {
             RootPanel.Visibility = Visibility.Collapsed;
+            AccountPanel.Visibility = Visibility.Collapsed;
             AddonsPanel.Visibility = Visibility.Collapsed;
             DebridPanel.Visibility = Visibility.Collapsed;
             PlaybackPanel.Visibility = Visibility.Collapsed;
             _firstFocusTarget = null;
-            if (_section == "addons")
+            if (_section == "account")
+            {
+                PageTitle.Text = S("SettingsAccount", "Account");
+                AccountPanel.Visibility = Visibility.Visible;
+                RenderAccount();
+                _firstFocusTarget = FirstButtonIn(AccountHost);
+            }
+            else if (_section == "addons")
             {
                 PageTitle.Text = S("SettingsAddonsTitle", "Addons");
                 InstallAddonButton.Content = S("SettingsInstallAddon", "Install Addon");
@@ -250,7 +273,7 @@ namespace Nuvio.Views
             var tag = button.Tag as string;
             if (string.IsNullOrEmpty(tag) || !tag.StartsWith("root|", StringComparison.Ordinal)) return;
             var id = tag.Substring("root|".Length);
-            if (id == "addons" || id == "debrid" || id == "playback")
+            if (id == "account" || id == "addons" || id == "debrid" || id == "playback")
             {
                 _viewModel.Navigation.NavigateSettings(id);
                 return;
@@ -822,6 +845,462 @@ namespace Nuvio.Views
             // key instead of a new focus call (the focus guard allowlists
             // every focus call site, and TryFocusKey already owns this one).
             TryFocusKey(tag);
+        }
+
+        // ---------- Account ----------
+
+        private void RenderAccount()
+        {
+            var focusedKey = FocusedAccountKey();
+            AccountHost.Children.Clear();
+            if (_account == null) return;
+
+            var server = _account.CurrentServer;
+            var session = _account.Session;
+
+            if (server != null && session != null && _account.IsSignedIn)
+            {
+                AccountHint.Visibility = Visibility.Collapsed;
+                var lastSyncMs = _account.LastSyncMs;
+                var syncText = lastSyncMs > 0
+                    ? string.Format(S("SettingsLastSynced", "Last synced {0}"), DateTimeOffset.FromUnixTimeMilliseconds(lastSyncMs).ToLocalTime().ToString("g"))
+                    : S("SettingsNotSyncedYet", "Not synced yet");
+
+                var statusCard = new Border
+                {
+                    Background = new SolidColorBrush(Color.FromArgb(0x8C, 0x0D, 0x0E, 0x13)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF)),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 10, 12, 10),
+                };
+                var statusStack = new StackPanel { Spacing = 4 };
+                statusStack.Children.Add(new TextBlock
+                {
+                    Text = !string.IsNullOrEmpty(session.UserEmail) ? session.UserEmail : S("SettingsSignedIn", "Signed in"),
+                    Foreground = new SolidColorBrush(Colors.White),
+                    FontSize = 11,
+                    FontWeight = Windows.UI.Text.FontWeights.Bold,
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                statusStack.Children.Add(new TextBlock
+                {
+                    Text = string.Format("Connected to {0}. Your addons, library, Continue Watching and watched marks sync with your other Nuvio apps.", server.Name),
+                    Foreground = new SolidColorBrush(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF)),
+                    FontSize = 8,
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                statusStack.Children.Add(new TextBlock
+                {
+                    Text = syncText,
+                    Foreground = new SolidColorBrush(Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF)),
+                    FontSize = 8,
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                statusCard.Child = statusStack;
+                AccountHost.Children.Add(statusCard);
+
+                var syncBtn = BuildRowButton(
+                    S("SettingsSyncNow", "Sync now"),
+                    S("SettingsSyncNowDescription", "Replace what's on this device with your account's addons and library"),
+                    null);
+                syncBtn.Tag = "account|sync";
+                syncBtn.Click += AccountSyncNow_Click;
+                AccountHost.Children.Add(syncBtn);
+
+                var profiles = _account.CachedProfiles;
+                if (profiles.Count > 1)
+                {
+                    var active = profiles.FirstOrDefault(p => p.ProfileIndex == _account.ActiveProfileIndex);
+                    var profileBtn = BuildRowButton(
+                        S("SettingsProfile", "Profile"),
+                        S("SettingsProfileDescription", "Each profile has its own addons, library and progress"),
+                        active != null ? active.DisplayName : "Profile " + _account.ActiveProfileIndex);
+                    profileBtn.Tag = "account|profile";
+                    profileBtn.Click += AccountChooseProfile_Click;
+                    AccountHost.Children.Add(profileBtn);
+                }
+
+                var signOutBtn = BuildRowButton(
+                    S("SettingsSignOut", "Sign out"),
+                    S("SettingsSignOutDescription", "Your addons and library stay on this device"),
+                    null);
+                signOutBtn.Tag = "account|signout";
+                signOutBtn.Click += AccountSignOut_Click;
+                AccountHost.Children.Add(signOutBtn);
+            }
+            else
+            {
+                AccountHint.Visibility = Visibility.Visible;
+                AccountHint.Text = S("SettingsAccountHint", "Sign in with your Nuvio account to bring over the addons, library and progress from your phone or computer, without typing addon links on the TV.");
+
+                if (server != null)
+                {
+                    AccountHost.Children.Add(BuildSectionHeader(S("SettingsSignInHeader", "SIGN IN")));
+                    if (server.TvLogin)
+                    {
+                        var codeBtn = BuildRowButton(
+                            S("SettingsSignInCode", "Sign in with a code"),
+                            S("SettingsSignInCodeDescription", "Enter a code on your phone or computer at nuvio.tv/link"),
+                            "›");
+                        codeBtn.Tag = "account|code";
+                        codeBtn.Click += AccountCodeSignIn_Click;
+                        AccountHost.Children.Add(codeBtn);
+                    }
+                    if (server.EmailPasswordAuth)
+                    {
+                        var emailBtn = BuildRowButton(
+                            S("SettingsSignInEmail", "Sign in with email"),
+                            S("SettingsSignInEmailDescription", "Use your Nuvio account email and password"),
+                            "›");
+                        emailBtn.Tag = "account|email";
+                        emailBtn.Click += AccountEmailSignIn_Click;
+                        AccountHost.Children.Add(emailBtn);
+                    }
+
+                    AccountHost.Children.Add(BuildSectionHeader(S("SettingsServerHeader", "SERVER")));
+                    var serverBtn = BuildRowButton(
+                        server.Name,
+                        server.Official ? S("SettingsBuiltInServer", "Built into this app") : server.BackendUrl,
+                        S("SettingsChange", "Change"));
+                    serverBtn.Tag = "account|server";
+                    serverBtn.Click += AccountChooseServer_Click;
+                    AccountHost.Children.Add(serverBtn);
+                }
+            }
+
+            AccountHost.Children.Add(BuildSectionHeader("STREMIO"));
+            var stremioBtn = BuildRowButton(
+                S("SettingsImportStremio", "Import from Stremio"),
+                S("SettingsImportStremioDescription", "Copy the addons (with their debrid setup), library and Continue Watching from your Stremio account"),
+                "›");
+            stremioBtn.Tag = "account|stremio";
+            stremioBtn.Click += AccountStremioImport_Click;
+            AccountHost.Children.Add(stremioBtn);
+
+            if (!string.IsNullOrEmpty(focusedKey))
+            {
+                if (!TryFocusKey(focusedKey))
+                {
+                    var first = FirstButtonIn(AccountHost);
+                    var firstTag = first != null ? first.Tag as string : null;
+                    if (!string.IsNullOrEmpty(firstTag)) TryFocusKey(firstTag);
+                }
+            }
+        }
+
+        private static TextBlock BuildSectionHeader(string title)
+        {
+            return new TextBlock
+            {
+                Text = title,
+                FontSize = 9,
+                FontWeight = Windows.UI.Text.FontWeights.Bold,
+                Foreground = new SolidColorBrush(Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF)),
+                Margin = new Thickness(0, 12, 0, 2),
+            };
+        }
+
+        private string FocusedAccountKey()
+        {
+            var focused = FocusManager.GetFocusedElement() as DependencyObject;
+            if (focused == null || !IsDescendantOf(focused, AccountHost)) return null;
+            for (var node = focused; node != null; node = VisualTreeHelper.GetParent(node))
+            {
+                var button = node as Button;
+                if (button != null) return button.Tag as string;
+            }
+            return null;
+        }
+
+        private async void AccountCodeSignIn_Click(object sender, RoutedEventArgs e)
+        {
+            var cts = new CancellationTokenSource();
+            var statusText = new TextBlock
+            {
+                Text = S("SettingsStartingSignIn", "Starting secure sign-in…"),
+                Foreground = new SolidColorBrush(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF)),
+                FontSize = 13,
+                TextWrapping = TextWrapping.Wrap,
+            };
+            var linkText = new TextBlock
+            {
+                Foreground = new SolidColorBrush(Colors.White),
+                FontSize = 15,
+                FontWeight = Windows.UI.Text.FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
+                Visibility = Visibility.Collapsed,
+            };
+            var codeText = new TextBlock
+            {
+                Foreground = new SolidColorBrush(Colors.White),
+                FontSize = 32,
+                FontWeight = Windows.UI.Text.FontWeights.ExtraBold,
+                CharacterSpacing = 120,
+                Visibility = Visibility.Collapsed,
+            };
+            var body = new StackPanel { Spacing = 10, MinWidth = 360 };
+            body.Children.Add(statusText);
+            body.Children.Add(linkText);
+            body.Children.Add(codeText);
+
+            var dialog = new ContentDialog
+            {
+                Title = S("SettingsSignInCode", "Sign in with a code"),
+                Content = body,
+                CloseButtonText = S("Cancel", "Cancel"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+
+            var shell = MainPage.Current;
+            var invoker = FocusManager.GetFocusedElement() as UIElement;
+            shell.DialogOpen = true;
+
+            var signInTask = _account.SignInWithCodeAsync(info =>
+            {
+                var _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+                {
+                    statusText.Text = S("SettingsCodeInstructions", "On your phone or computer, open this address and enter the code below:");
+                    linkText.Text = (info.LinkUrl ?? "https://nuvio.tv/link").Replace("https://", string.Empty).Replace("http://", string.Empty);
+                    linkText.Visibility = Visibility.Visible;
+                    codeText.Text = info.Code;
+                    codeText.Visibility = Visibility.Visible;
+                });
+            }, cts.Token).ContinueWith(t =>
+            {
+                var _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+                {
+                    if (t.IsCanceled || cts.IsCancellationRequested) return;
+                    if (t.IsFaulted)
+                    {
+                        var ex = t.Exception != null && t.Exception.InnerException != null ? t.Exception.InnerException : t.Exception;
+                        statusText.Text = ex != null ? ex.Message : S("SettingsCouldNotStartSignIn", "Could not start sign-in.");
+                        linkText.Visibility = Visibility.Collapsed;
+                        codeText.Visibility = Visibility.Collapsed;
+                        return;
+                    }
+                    shell.ShowToast(S("SettingsSignedIn", "Signed in"), "success");
+                    try { dialog.Hide(); } catch (Exception) { }
+                });
+            });
+
+            try
+            {
+                await dialog.ShowAsync().AsTask().ConfigureAwait(true);
+            }
+            finally
+            {
+                cts.Cancel();
+                cts.Dispose();
+                shell.DialogOpen = false;
+                RestoreDialogInvoker(invoker);
+            }
+            var ignored = signInTask;
+        }
+
+        private async void AccountEmailSignIn_Click(object sender, RoutedEventArgs e)
+        {
+            var emailRes = await MainPage.Current.RequestTextAsync(
+                new TextEntryRequest(S("SettingsEmail", "Email"), "email", string.Empty)).ConfigureAwait(true);
+            if (emailRes == null || string.IsNullOrWhiteSpace(emailRes.Text)) return;
+
+            var passRes = await MainPage.Current.RequestTextAsync(
+                new TextEntryRequest(S("SettingsPassword", "Password"), "password", string.Empty)).ConfigureAwait(true);
+            if (passRes == null || string.IsNullOrEmpty(passRes.Text)) return;
+
+            MainPage.Current.ShowToast(S("SettingsSigningIn", "Signing in…"));
+            try
+            {
+                await _account.SignInWithEmailAsync(emailRes.Text.Trim(), passRes.Text).ConfigureAwait(true);
+                MainPage.Current.ShowToast(S("SettingsSignedIn", "Signed in"), "success");
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Email sign-in failed", ex);
+                MainPage.Current.ShowToast("Sign-in failed: " + ex.Message, "error", 5000);
+            }
+        }
+
+        private async void AccountSyncNow_Click(object sender, RoutedEventArgs e)
+        {
+            MainPage.Current.ShowToast(S("SettingsSyncing", "Syncing…"));
+            try
+            {
+                await _account.PullAllAsync(true).ConfigureAwait(true);
+                MainPage.Current.ShowToast(S("SettingsSynced", "Synced"), "success");
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Manual sync failed", ex);
+                MainPage.Current.ShowToast("Sync failed: " + ex.Message, "error", 5000);
+            }
+        }
+
+        private async void AccountSignOut_Click(object sender, RoutedEventArgs e)
+        {
+            if (!await ShowConfirmAsync(
+                S("SettingsSignOutTitle", "Sign out?"),
+                S("SettingsSignOutConfirm", "Sync stops until you sign in again."),
+                S("SettingsSignOut", "Sign out")).ConfigureAwait(true))
+            {
+                return;
+            }
+            await _account.SignOutAsync().ConfigureAwait(true);
+        }
+
+        private async void AccountChooseServer_Click(object sender, RoutedEventArgs e)
+        {
+            var options = new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("official", "Nuvio (Built-in server)"),
+                new KeyValuePair<string, string>("discover", "Self-hosted server (discover from address)"),
+                new KeyValuePair<string, string>("manual", "Enter server details (URL + publishable key)"),
+            };
+            var choice = await ShowChoiceDialogAsync(S("SettingsNuvioServer", "Nuvio server"), options).ConfigureAwait(true);
+            if (string.IsNullOrEmpty(choice)) return;
+
+            try
+            {
+                if (choice == "official")
+                {
+                    await _account.SetServerAsync(null).ConfigureAwait(true);
+                    MainPage.Current.ShowToast(S("SettingsServerSaved", "Server saved"), "success");
+                }
+                else if (choice == "discover")
+                {
+                    var addr = await MainPage.Current.RequestTextAsync(
+                        new TextEntryRequest(S("SettingsServerAddress", "Server address"), "url", string.Empty)).ConfigureAwait(true);
+                    if (addr == null || string.IsNullOrWhiteSpace(addr.Text)) return;
+                    MainPage.Current.ShowToast(S("SettingsConnecting", "Connecting…"));
+                    var discovered = await _account.DiscoverServerAsync(addr.Text).ConfigureAwait(true);
+                    await _account.SetServerAsync(discovered).ConfigureAwait(true);
+                    MainPage.Current.ShowToast(S("SettingsServerConnected", "Server connected"), "success");
+                }
+                else if (choice == "manual")
+                {
+                    var current = _account.CurrentServer;
+                    var urlRes = await MainPage.Current.RequestTextAsync(
+                        new TextEntryRequest("Backend URL", "url", current != null ? current.BackendUrl : "https://")).ConfigureAwait(true);
+                    if (urlRes == null || string.IsNullOrWhiteSpace(urlRes.Text)) return;
+                    var keyRes = await MainPage.Current.RequestTextAsync(
+                        new TextEntryRequest("Publishable (anon) key", "text", current != null ? current.PublishableKey : string.Empty)).ConfigureAwait(true);
+                    if (keyRes == null || string.IsNullOrWhiteSpace(keyRes.Text)) return;
+                    await _account.SetServerAsync(AccountService.ManualServer(urlRes.Text, keyRes.Text)).ConfigureAwait(true);
+                    MainPage.Current.ShowToast(S("SettingsServerSaved", "Server saved"), "success");
+                }
+            }
+            catch (Exception ex)
+            {
+                MainPage.Current.ShowToast(ex.Message, "error", 5000);
+            }
+        }
+
+        private async void AccountChooseProfile_Click(object sender, RoutedEventArgs e)
+        {
+            IReadOnlyList<NuvioProfile> profiles = _account.CachedProfiles;
+            try { profiles = await _account.PullProfilesAsync().ConfigureAwait(true); }
+            catch (Exception) { }
+            if (profiles.Count == 0) return;
+
+            var options = new List<KeyValuePair<string, string>>();
+            foreach (var p in profiles)
+            {
+                var label = (p.ProfileIndex == _account.ActiveProfileIndex ? "✓ " : string.Empty)
+                    + p.DisplayName + (p.PinEnabled ? " (PIN)" : string.Empty);
+                options.Add(new KeyValuePair<string, string>(p.ProfileIndex.ToString(), label));
+            }
+            var chosen = await ShowChoiceDialogAsync(S("SettingsSwitchProfile", "Switch profile"), options).ConfigureAwait(true);
+            int targetIndex;
+            if (string.IsNullOrEmpty(chosen) || !int.TryParse(chosen, out targetIndex) || targetIndex == _account.ActiveProfileIndex) return;
+
+            var target = profiles.FirstOrDefault(p => p.ProfileIndex == targetIndex);
+            if (target != null && target.PinEnabled)
+            {
+                var pinRes = await MainPage.Current.RequestTextAsync(
+                    new TextEntryRequest("PIN for " + target.DisplayName, "password", string.Empty)).ConfigureAwait(true);
+                if (pinRes == null || string.IsNullOrEmpty(pinRes.Text)) return;
+                try
+                {
+                    var verify = await _account.VerifyProfilePinAsync(target.ProfileIndex, pinRes.Text).ConfigureAwait(true);
+                    if (!verify.Unlocked)
+                    {
+                        MainPage.Current.ShowToast(verify.Message ?? "Wrong PIN", "error");
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MainPage.Current.ShowToast("Couldn't check the PIN: " + ex.Message, "error");
+                    return;
+                }
+            }
+            await _account.SwitchProfileAsync(targetIndex).ConfigureAwait(true);
+            MainPage.Current.ShowToast(S("SettingsSynced", "Synced"), "success");
+        }
+
+        private async void AccountStremioImport_Click(object sender, RoutedEventArgs e)
+        {
+            var emailRes = await MainPage.Current.RequestTextAsync(
+                new TextEntryRequest(S("SettingsStremioEmail", "Stremio email"), "email", string.Empty)).ConfigureAwait(true);
+            if (emailRes == null || string.IsNullOrWhiteSpace(emailRes.Text)) return;
+
+            var passRes = await MainPage.Current.RequestTextAsync(
+                new TextEntryRequest(S("SettingsStremioPassword", "Stremio password"), "password", string.Empty)).ConfigureAwait(true);
+            if (passRes == null || string.IsNullOrEmpty(passRes.Text)) return;
+
+            try
+            {
+                var summary = await _account.ImportFromStremioAsync(emailRes.Text.Trim(), passRes.Text, step =>
+                {
+                    var _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () => MainPage.Current.ShowToast(step));
+                }).ConfigureAwait(true);
+                var msg = string.Format("Imported {0} addon(s), {1} library title(s)", summary.Addons, summary.Library);
+                if (summary.Progress > 0) msg += string.Format(", {0} in progress", summary.Progress);
+                MainPage.Current.ShowToast(msg, "success", 5000);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Stremio import failed", ex);
+                MainPage.Current.ShowToast("Import failed: " + ex.Message, "error", 5000);
+            }
+        }
+
+        private async Task<string> ShowChoiceDialogAsync(string title, IReadOnlyList<KeyValuePair<string, string>> options)
+        {
+            string selected = null;
+            var panel = new StackPanel { Spacing = 8, MinWidth = 360 };
+            var dialog = new ContentDialog
+            {
+                Title = title,
+                Content = panel,
+                CloseButtonText = S("Cancel", "Cancel"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+            foreach (var opt in options)
+            {
+                var key = opt.Key;
+                var btn = new Button
+                {
+                    Content = opt.Value,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    MinHeight = 48,
+                };
+                btn.Click += (s, e) => { selected = key; dialog.Hide(); };
+                panel.Children.Add(btn);
+            }
+            var shell = MainPage.Current;
+            var invoker = FocusManager.GetFocusedElement() as UIElement;
+            shell.DialogOpen = true;
+            try
+            {
+                await dialog.ShowAsync().AsTask().ConfigureAwait(true);
+            }
+            finally
+            {
+                shell.DialogOpen = false;
+                RestoreDialogInvoker(invoker);
+            }
+            return selected;
         }
 
         // ---------- Confirm dialog ----------
