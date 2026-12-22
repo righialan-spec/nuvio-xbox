@@ -1,7 +1,7 @@
-<!-- Settings page (Milestone 6, Addons + Debrid + Playback): root list, the Addons
-     section, the Debrid section and the Playback section. Ported from web/js/views/settings.js.
+<!-- Settings page (Milestone 6, Account + Addons + Debrid + Playback): root list, the Account
+     section, the Addons section, the Debrid section and the Playback section. Ported from web/js/views/settings.js.
      Every user-visible string is set in code-behind through S() (no literals
-     here); the root rows, addon cards, debrid rows and playback rows are built imperatively
+     here); the root rows, account rows, addon cards, debrid rows and playback rows are built imperatively
      in code-behind so focus can be restored by key across re-renders.
      XYFocus keyboard navigation is off on purpose: the controller poll owns
      every move (see MainPage.OnPreviewKeyDown). -->
@@ -18,9 +18,6 @@
     Background="Transparent">
 
     <views:FocusablePage.Resources>
-        <!-- Primary button (Install Addon): the web .btn primary (28 high,
-             radius 14, font 9) on the same glass template as the Details hero
-             buttons and the Streams primary button. -->
         <Style x:Key="SettingsPrimaryButtonStyle" TargetType="Button">
             <Setter Property="Background" Value="#A62F6FED"/>
             <Setter Property="Foreground" Value="White"/>
@@ -71,8 +68,6 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        <!-- Secondary button (Reset to Defaults, addon actions): same glass
-             template, translucent white fill instead of blue. -->
         <Style x:Key="SettingsButtonStyle" TargetType="Button">
             <Setter Property="Background" Value="#1FFFFFFF"/>
             <Setter Property="Foreground" Value="#B8FFFFFF"/>
@@ -123,17 +118,10 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        <!-- Small action button inside an addon card: the secondary template,
-             tighter padding and font. -->
         <Style x:Key="SettingsActionButtonStyle" TargetType="Button" BasedOn="{StaticResource SettingsButtonStyle}">
             <Setter Property="Padding" Value="10,0"/>
             <Setter Property="FontSize" Value="8"/>
         </Style>
-        <!-- Full-width settings row (root list, debrid rows): label +
-             description stacked, value/chevron at the end (set as Content in
-             code-behind). The focus ring is the plain white static ring, 3 epx,
-             Margin -1 — the same ring as every other page. No zoom: a
-             full-width row must not scale. -->
         <Style x:Key="SettingsRowButtonStyle" TargetType="Button">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Foreground" Value="White"/>
@@ -179,15 +167,18 @@
         </Style>
     </views:FocusablePage.Resources>
 
-    <!-- Page padding is set in code-behind (content-start + visual anchor,
-         28 top, from the shared ContentPagePadding) so RTL flips the sides,
-         like StreamsPage. -->
     <ScrollViewer VerticalScrollBarVisibility="Hidden" XYFocusKeyboardNavigation="Disabled">
         <StackPanel x:Name="ContentStack" Spacing="0">
             <TextBlock x:Name="PageTitle" Foreground="White" FontSize="21" FontWeight="ExtraBold" TextWrapping="Wrap" shared:TextGlow.IsEnabled="True"/>
 
             <!-- Root list: one row per section, built in code-behind. -->
             <StackPanel x:Name="RootPanel" Spacing="6" Margin="0,16,0,0"/>
+
+            <!-- Account section. -->
+            <StackPanel x:Name="AccountPanel" Visibility="Collapsed" Margin="0,16,0,0">
+                <TextBlock x:Name="AccountHint" Foreground="#B8FFFFFF" FontSize="9" TextWrapping="Wrap" shared:TextGlow.IsEnabled="True"/>
+                <StackPanel x:Name="AccountHost" Spacing="6" Margin="0,12,0,0"/>
+            </StackPanel>
 
             <!-- Addons section. -->
             <StackPanel x:Name="AddonsPanel" Visibility="Collapsed" Margin="0,16,0,0">
