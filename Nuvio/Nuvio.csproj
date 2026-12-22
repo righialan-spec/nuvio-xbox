@@ -110,6 +110,7 @@
     <Compile Include="Services\SubtitleService.cs" />
     <Compile Include="Services\PlayerService.cs" />
     <Compile Include="Services\DebridService.cs" />
+    <Compile Include="Services\AccountService.cs" />
     <Compile Include="ViewModels\StreamsViewModel.cs" />
     <Compile Include="ViewModels\PlayerViewModel.cs" />
     <Compile Include="ViewModels\SettingsViewModel.cs" />
