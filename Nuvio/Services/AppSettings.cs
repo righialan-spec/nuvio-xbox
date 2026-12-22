@@ -166,8 +166,7 @@ namespace Nuvio.Services
         }
 
         // Typed conveniences for the keys Milestone 1 reads.
-        public string AppLanguage { get { return NormalizeLanguageTag(GetString("appLanguage", "ar")); } }
-
+        public string AppLanguage { get { return "en"; } }
         /// <summary>Normalizes a stored language tag so a stray separator or whitespace
         /// cannot silently flip the layout: "ar_EG" and " ar " both mean Arabic, and an
         /// empty tag means the Arabic default.</summary>
