@@ -820,6 +820,48 @@ namespace Nuvio.Views
             AddPlaybackEngineRow("vlc",
                 S("SettingsPlaybackEngineVlc", "VLC only"),
                 S("SettingsPlaybackEngineVlcDescription", "Plays with VLC from the first open — for testing and comparison"), current);
+
+            PlaybackHost.Children.Add(new TextBlock
+            {
+                Text = S("SettingsVideoDecoderHeader", "FFMPEG VIDEO DECODER"),
+                FontSize = 9,
+                FontWeight = Windows.UI.Text.FontWeights.Bold,
+                Foreground = new SolidColorBrush(Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF)),
+                Margin = new Thickness(0, 14, 0, 2),
+            });
+            var decoder = _viewModel.Settings.FfmpegDecoder;
+            if (decoder != "d3d11" && decoder != "software") decoder = "system";
+            AddPlaybackDecoderRow("system",
+                S("SettingsDecoderSystem", "System hardware (Recommended)"),
+                S("SettingsDecoderSystemDescription", "Xbox native hardware decoder — avoids tearing and interlacing issues"), decoder);
+            AddPlaybackDecoderRow("d3d11",
+                S("SettingsDecoderD3d11", "FFmpeg D3D11"),
+                S("SettingsDecoderD3d11Description", "FFmpeg internal D3D11 decoder"), decoder);
+            AddPlaybackDecoderRow("software",
+                S("SettingsDecoderSoftware", "Software (CPU)"),
+                S("SettingsDecoderSoftwareDescription", "Decodes video on CPU — use if a file still shows visual glitches"), decoder);
+        }
+
+        private void AddPlaybackDecoderRow(string value, string label, string description, string current)
+        {
+            var button = BuildRowButton(label, description,
+                string.Equals(current, value, StringComparison.Ordinal) ? "✓" : null);
+            button.Tag = "playback|decoder|" + value;
+            button.Click += PlaybackDecoder_Click;
+            PlaybackHost.Children.Add(button);
+        }
+
+        private void PlaybackDecoder_Click(object sender, RoutedEventArgs e)
+        {
+            var button = sender as Button;
+            if (button == null) return;
+            var tag = button.Tag as string;
+            if (string.IsNullOrEmpty(tag) || !tag.StartsWith("playback|decoder|", StringComparison.Ordinal)) return;
+            var value = tag.Substring("playback|decoder|".Length);
+            if (value != "system" && value != "d3d11" && value != "software") return;
+            _viewModel.Settings.Set("ffmpegDecoder", value);
+            RenderPlayback();
+            TryFocusKey(tag);
         }
 
         private void AddPlaybackEngineRow(string value, string label, string description, string current)

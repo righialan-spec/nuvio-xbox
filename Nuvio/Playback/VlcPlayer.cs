@@ -26,7 +26,7 @@ namespace Nuvio.Playback
     /// </remarks>
     internal sealed class VlcPlayer : IDisposable
     {
-        private const int NetworkCachingMs = 3000;
+        private const int NetworkCachingMs = 5000;
         private const int MaxReconnects = 5;
         // Reconnect loop guard: a drop whose attempt never advanced the
         // position past its start baseline is deterministic (the 795s

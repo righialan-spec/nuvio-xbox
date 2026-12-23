@@ -23,6 +23,7 @@ namespace Nuvio.Playback
         public Dictionary<string, string> Headers = new Dictionary<string, string>();
         public bool HardwareDecoding = true;
         public string EngineMode = "auto";
+        public string DecoderMode = "system";
     }
 
     /// <summary>Native Windows Media Foundation playback for the UWP app.</summary>

@@ -57,6 +57,7 @@ namespace Nuvio.Services
             defaults.SetNamedValue("resumePlayback", JsonHelpers.CreateBool(true));
             defaults.SetNamedValue("hardwareDecoding", JsonHelpers.CreateBool(true));
             defaults.SetNamedValue("playbackEngine", JsonHelpers.CreateString("auto"));
+            defaults.SetNamedValue("ffmpegDecoder", JsonHelpers.CreateString("system"));
             // Streams
             defaults.SetNamedValue("showUnsupportedStreams", JsonHelpers.CreateBool(false));
             defaults.SetNamedValue("streamSort", JsonHelpers.CreateString("addon"));
@@ -246,5 +247,6 @@ namespace Nuvio.Services
         public bool RememberLastStream { get { return GetBool("rememberLastStream", true); } }
         public bool HardwareDecoding { get { return GetBool("hardwareDecoding", true); } }
         public string PlaybackEngine { get { return GetString("playbackEngine", "auto"); } }
+        public string FfmpegDecoder { get { return GetString("ffmpegDecoder", "system"); } }
     }
 }

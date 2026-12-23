@@ -147,6 +147,7 @@ namespace Nuvio.Services
                 Headers = StreamAnalysis.StreamHeaders(stream, out droppedHeaders),
                 HardwareDecoding = _settings.GetBool("hardwareDecoding", true),
                 EngineMode = _settings.PlaybackEngine,
+                DecoderMode = _settings.FfmpegDecoder,
             };
             if (droppedHeaders.Count > 0)
             {

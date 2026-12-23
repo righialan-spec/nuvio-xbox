@@ -381,7 +381,7 @@ namespace Nuvio.Playback
                 // started — see LogActualDecoder, called when the video is
                 // ready and on failure. Automatic asks for D3D11 hardware
                 // and falls back to software if it is unavailable.
-                Log.Write("FFmpeg decoder: " + RequestedDecoderLabel(request.HardwareDecoding));
+                Log.Write("FFmpeg decoder: " + RequestedDecoderLabel(request.HardwareDecoding, request.DecoderMode));
 
                 var config = CreateConfig(request);
                 if (hasHeaders && !adaptive)
@@ -451,6 +451,7 @@ namespace Nuvio.Playback
                         Headers = request.Headers,
                         HardwareDecoding = request.HardwareDecoding,
                         EngineMode = request.EngineMode,
+                        DecoderMode = request.DecoderMode,
                     };
                     await OpenSourceAsync(retryRequest, uri, generation, token);
                     return;
@@ -509,10 +510,23 @@ namespace Nuvio.Playback
             config.General.ReadAheadBufferDuration = TimeSpan.FromSeconds(30);
             config.General.ReadAheadBufferSize = 100 * 1024 * 1024;
             Log.Write("FFmpeg read-ahead buffer configured: duration=30s size=100MB (104857600 bytes)");
-            config.Video.VideoDecoderMode = request != null && request.HardwareDecoding
-                ? VideoDecoderMode.Automatic
-                : VideoDecoderMode.ForceFFmpegSoftwareDecoder;
+            config.Video.VideoDecoderMode = SelectVideoDecoderMode(request);
             return config;
+        }
+
+        private static VideoDecoderMode SelectVideoDecoderMode(OpenRequest request)
+        {
+            if (request == null || !request.HardwareDecoding)
+                return VideoDecoderMode.ForceFFmpegSoftwareDecoder;
+            switch (request.DecoderMode)
+            {
+                case "d3d11":
+                    return VideoDecoderMode.Automatic;
+                case "software":
+                    return VideoDecoderMode.ForceFFmpegSoftwareDecoder;
+                default:
+                    return VideoDecoderMode.ForceSystemDecoder;
+            }
         }
 
         // FFmpeg's HTTP protocol reads these options when it opens the URI
@@ -764,10 +778,13 @@ namespace Nuvio.Playback
             RaiseEnded("error", message);
         }
 
-        private static string RequestedDecoderLabel(bool hardwareDecoding)
+        private static string RequestedDecoderLabel(bool hardwareDecoding, string decoderMode)
         {
-            return hardwareDecoding ? "D3D11 hardware requested (hwdec=true)"
-                : "software requested (hwdec=false)";
+            if (!hardwareDecoding || decoderMode == "software")
+                return "software requested (hwdec=" + hardwareDecoding + ", mode=" + (decoderMode ?? "system") + ")";
+            if (decoderMode == "d3d11")
+                return "FFmpeg D3D11 hardware requested (hwdec=true, mode=d3d11)";
+            return "System hardware requested (hwdec=true, mode=system)";
         }
 
         // The kind for an open failure is the exception type + HResult only.

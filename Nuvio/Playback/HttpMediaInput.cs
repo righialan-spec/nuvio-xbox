@@ -12,71 +12,48 @@ using Windows.Web.Http.Filters;
 namespace Nuvio.Playback
 {
     /// <summary>
-    /// Feeds VLC a stream downloaded with Windows' own HTTP stack instead of VLC's. VLC's UWP build
-    /// failed to open every https link on the Xbox within a fraction of a second, while Windows'
-    /// stack handles certificates, redirects (e.g. addon to debrid server) and TLS itself. It also
-    /// sends any request headers a stream asks for, which LibVLC 3 can't (only User-Agent and Referer).
-    /// Seeking is done with HTTP range requests.
+    /// Feeds VLC a stream downloaded with Windows' own HTTP stack instead of VLC's.
+    /// Keeps a small pool of up to 3 active HTTP range streams so non-interleaved MP4s
+    /// (whose video, audio and subtitle chunks sit at separate byte offsets) do not close
+    /// and reopen an HTTPS connection on every demuxer seek.
     /// </summary>
     /// <remarks>VLC calls Open, Read, Seek and Close on its input thread, one at a time.</remarks>
     internal sealed class HttpMediaInput : MediaInput
     {
         private const string DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NuvioUWP-VLC";
+        private const int MaxStreamSlots = 3;
+        private const ulong MaxForwardSkipBytes = 64 * 1024;
         private static readonly HttpClient Client = CreateClient();
 
+        private sealed class StreamSlot
+        {
+            public HttpResponseMessage Response;
+            public Stream Body;
+            public ulong Position;
+            public bool AtEof;
+            public long LastUsedTicks;
+        }
+
         private readonly object _sync = new object();
-        // One cancellation source for the input's lifetime: Abort() cancels
-        // its token so a request in flight is asked to stop at once, and
-        // every network wait also has a hard 15s bound (WaitBounded) so the
-        // input thread is freed even if the WinRT stack ignores the
-        // cancellation. Created in the constructor, never replaced, disposed
-        // once by Close().
         private CancellationTokenSource _cts;
         private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
         private string _lastInputOp = "Idle";
         private long _lastInputOpTicks;
         private readonly IDictionary<string, string> _headers;
         private readonly byte[] _buffer = new byte[256 * 1024];
+        private readonly StreamSlot[] _slots = new StreamSlot[MaxStreamSlots];
+        private int _activeSlot;
         private Uri _uri;
-        private HttpResponseMessage _response;
-        private Stream _body;
         private ulong _position;
         private ulong _length;
         private bool _supportsRanges;
         private bool _aborted;
         private bool _retriedRead;
-        // True once the current body has returned 0 bytes (clean EOF).
-        // Cleared when OpenAt swaps a fresh body in. Seek must not
-        // short-circuit to the current position on an EOF'd body: the
-        // demuxer would be told the seek worked and then read EOF again.
-        private bool _bodyAtEof;
-        // Consecutive premature-EOF resumes that yielded zero bytes
-        // (see Read). Capped at 3, then the dead state governs retries.
-        // Reset on any positive read, on a successful OpenAt/Seek, and
-        // when the dead state rearms for a fresh bout.
         private int _zeroYieldEofResumes;
-        // Last Content-Range instrumentation line (see OpenAt): normal
-        // opens are throttled to one line per 30s so demux seek-scatter
-        // cannot flood the log; mismatches always log.
         private long _lastContentRangeLogTicks;
-        // Simple-UA fallback (428/403) is logged once per input: seeks and
-        // read-resumes re-enter OpenAt, and their failure logging is
-        // already throttled — the UA lines must not flood past it.
         private bool _loggedSimpleUserAgent;
-        // 6.1b: a 416 in Seek retries from byte 0 once (see Seek). The
-        // input is created fresh per source, so no explicit reset.
         private bool _retriedFromZeroOn416;
 
-        // Read-flood guard: once the input is dead (broken or missing body
-        // after a failed resume), Read returns -1 silently and only retries
-        // every 5s. No log line on the healthy path; the first error of each
-        // death bout is still logged in full, then one summary every 5s.
-        // All of these are touched on VLC's single input thread only, same
-        // as _retriedRead. No Thread.Sleep here: Thread.Sleep is not proven
-        // for this UWP target (Microsoft Learn "Applies to" lists .NET /
-        // .NET Framework / .NET Standard only, no UWP row, unlike
-        // Interlocked.Exchange which lists UWP 10.0), so the dead path spins
-        // cheaply on a flag check + counter instead of sleeping.
         private bool _dead;
         private long _deadSinceTicks;
         private long _deadReadCount;
@@ -84,18 +61,12 @@ namespace Nuvio.Playback
         private long _lastResumeAttemptTicks;
         private string _lastErrorKind;
 
-        // Same throttling for repeated failed seeks (cheap insurance: a
-        // seek does network I/O, so it cannot flood like Read, but a
-        // demuxer retrying seeks must not log a full stack per attempt).
         private long _seekFailCount;
         private long _seekFailSinceTicks;
         private long _lastSeekFailTicks;
         private long _lastSeekSummaryTicks;
         private string _lastSeekErrorKind;
 
-        // Stop diagnostics (step 2b): progress counters for the input
-        // thread, read by the 5s stop watcher only. Cheap writes, no log
-        // lines (Read is a hot path), no branching on them anywhere.
         private long _readCount;
         private long _lastReadUtcTicks;
         private long _closeCount;
@@ -110,7 +81,6 @@ namespace Nuvio.Playback
             get { return Interlocked.Read(ref _closeCount); }
         }
 
-        /// <summary>Milliseconds since the last Read, or -1 when no Read ever ran.</summary>
         internal long LastReadAgeMs
         {
             get
@@ -124,13 +94,11 @@ namespace Nuvio.Playback
             }
         }
 
-        /// <summary>Last operation the input thread entered: "OpenAt", "Read", "Seek" or "Idle".</summary>
         internal string LastInputOp
         {
             get { return _lastInputOp; }
         }
 
-        /// <summary>Milliseconds since the input thread entered its current operation, or -1 when idle.</summary>
         internal long LastInputOpAgeMs
         {
             get
@@ -159,6 +127,10 @@ namespace Nuvio.Playback
             _uri = new Uri(url);
             _headers = headers ?? new Dictionary<string, string>();
             _cts = new CancellationTokenSource();
+            for (var i = 0; i < MaxStreamSlots; i++)
+            {
+                _slots[i] = new StreamSlot();
+            }
             CanSeek = true;
         }
 
@@ -168,9 +140,6 @@ namespace Nuvio.Playback
             lock (_sync)
             {
                 _aborted = true;
-                // Cancel first: a request in flight is asked to stop before
-                // the body is torn down. Skipped when Close() already
-                // disposed the source (nothing left to cancel).
                 if (_cts != null)
                 {
                     try
@@ -181,7 +150,7 @@ namespace Nuvio.Playback
                     {
                     }
                 }
-                CloseResponse();
+                CloseAllSlots();
             }
         }
 
@@ -189,7 +158,7 @@ namespace Nuvio.Playback
         {
             try
             {
-                OpenAt(0);
+                OpenAt(0, 0);
                 Log.Write("Opened stream: " + (_length > 0 ? Math.Round(_length / 1048576.0) + " MB" : "unknown size") +
                     (_supportsRanges ? ", seekable" : ", not seekable") + ", from " + Log.DescribeUrl(_uri.AbsoluteUri));
                 size = _length;
@@ -222,10 +191,6 @@ namespace Nuvio.Playback
                     failedReadsBeforeRecovery = _deadReadCount;
                     _dead = false;
                     _retriedRead = false;
-                    // A fresh bout after the 5s dead wait: the
-                    // premature-EOF cap below must not carry over, or
-                    // the rearmed read would re-enter the dead state
-                    // without ever reopening the stream.
                     _zeroYieldEofResumes = 0;
                 }
                 else
@@ -246,16 +211,13 @@ namespace Nuvio.Playback
                 {
                     return -1;
                 }
-                // A dropped connection: pick the download back up where it stopped.
-                // Rearmed every 5s while dead (TryRearm above); a failed resume
-                // enters the dead state instead of retrying on every Read.
                 if (!_retriedRead && _supportsRanges && (_length == 0 || _position < _length))
                 {
                     _retriedRead = true;
                     Log.Write("Stream read failed (" + ex.Message + "), resuming at " + _position);
                     try
                     {
-                        OpenAt(_position);
+                        OpenAt(_position, _activeSlot);
                         var read = ReadWithEofResume(len, resumedFromDead, entryPos, failedReadsBeforeRecovery);
                         _retriedRead = false;
                         return read;
@@ -285,17 +247,6 @@ namespace Nuvio.Playback
                 return -1;
             }
 
-            // One read, resuming in place on a premature EOF: a clean
-            // 0-byte read well before the known end of the file (a
-            // truncated or capped range body) is not the end of the
-            // stream, so reopen at the same position and read again
-            // instead of reporting EOF to VLC. At most 3 consecutive
-            // resumes that again yield zero bytes; after that the dead
-            // state (5s rearm) governs further retries. Honest EOF at
-            // or past the known length still returns 0. Exceptions from
-            // the read itself propagate to the caller's resume path; a
-            // failed reopen follows the exception-resume pattern (log,
-            // EnterDead, -1) rather than reopening twice.
             int ReadWithEofResume(uint length, bool recoveredFromDead, ulong recoveredEntryPos, long recoveredFailedReads)
             {
                 while (true)
@@ -327,7 +278,7 @@ namespace Nuvio.Playback
                     Log.Write("Stream premature EOF at " + _position + " of " + _length + " from host " + _uri.Host + "; resuming (attempt " + attempt + "/3)");
                     try
                     {
-                        OpenAt(_position);
+                        OpenAt(_position, _activeSlot);
                     }
                     catch (Exception resumeEx)
                     {
@@ -339,16 +290,14 @@ namespace Nuvio.Playback
                         EnterDead(resumeEx);
                         return -1;
                     }
-                    // OpenAt resets the counter on success (a fresh body
-                    // from a seek starts clean); restore this bout's
-                    // count so consecutive zero-yield resumes still cap.
                     _zeroYieldEofResumes = attempt;
                 }
             }
 
             int ReadOnce(uint length)
             {
-                var body = _body;
+                var slot = _slots[_activeSlot];
+                var body = slot.Body;
                 if (body == null)
                 {
                     throw new IOException("No response");
@@ -362,12 +311,14 @@ namespace Nuvio.Playback
                     {
                         Marshal.Copy(_buffer, 0, buf, read);
                         _position += (ulong)read;
-                        _bodyAtEof = false;
+                        slot.Position = _position;
+                        slot.AtEof = false;
+                        slot.LastUsedTicks = DateTime.UtcNow.Ticks;
                         _zeroYieldEofResumes = 0;
                     }
                     else if (read == 0)
                     {
-                        _bodyAtEof = true;
+                        slot.AtEof = true;
                     }
                     return read;
                 }
@@ -384,48 +335,64 @@ namespace Nuvio.Playback
             {
                 return false;
             }
-            // Same position with a live body needs no reopen — unless
-            // that body already hit EOF, in which case the seek must
-            // reopen or the next read reports EOF again.
-            if (offset == _position && _body != null && !_bodyAtEof)
+            // Exact match on any live slot in the pool (instant switch, zero HTTP overhead).
+            for (var i = 0; i < MaxStreamSlots; i++)
             {
-                _zeroYieldEofResumes = 0;
+                var slot = _slots[i];
+                if (slot.Body != null && !slot.AtEof && slot.Position == offset)
+                {
+                    _activeSlot = i;
+                    _position = offset;
+                    slot.LastUsedTicks = DateTime.UtcNow.Ticks;
+                    _dead = false;
+                    _retriedRead = false;
+                    _zeroYieldEofResumes = 0;
+                    return true;
+                }
+            }
+            // Small forward jump on an already-open slot: drain instead of reopening HTTPS.
+            var bestSkipIndex = -1;
+            ulong bestSkipDistance = MaxForwardSkipBytes + 1;
+            for (var i = 0; i < MaxStreamSlots; i++)
+            {
+                var slot = _slots[i];
+                if (slot.Body != null && !slot.AtEof && offset > slot.Position)
+                {
+                    var distance = offset - slot.Position;
+                    if (distance <= MaxForwardSkipBytes && distance < bestSkipDistance)
+                    {
+                        bestSkipDistance = distance;
+                        bestSkipIndex = i;
+                    }
+                }
+            }
+            if (bestSkipIndex >= 0 && TrySkipForwardOnSlot(bestSkipIndex, offset))
+            {
                 return true;
             }
             if (!_supportsRanges)
             {
                 return false;
             }
-            // 6.1a: log only — the value is NOT changed. Returning true at
-            // a clamped position would lie to the demuxer (the body is
-            // still at the old position), so an over-length seek keeps
-            // failing below exactly as before, but now with a trace.
             if (_length > 0 && offset > _length)
             {
                 Log.Write("VLC seek clamped: requested=" + offset + " length=" + _length + " clamped=" + _length);
             }
+            var targetSlot = SelectSlotForOpen();
             SetInputOp("Seek");
             try
             {
                 try
                 {
-                    OpenAt(offset);
+                    OpenAt(offset, targetSlot);
                     return true;
                 }
                 catch (HttpRangeNotSatisfiableException)
                 {
-                    // 6.1b: the seek target is past the server's end of the
-                    // file (stale length, or a resume past the end). Retry
-                    // once from byte 0: the demuxer asked for a position
-                    // that does not exist, so starting the body at 0 is the
-                    // only usable answer. A second 416 (or a failed retry)
-                    // falls through to the failure path below. Read-resume
-                    // deliberately never retries from 0 — Read must return
-                    // the bytes at _position.
                     if (_retriedFromZeroOn416) throw;
                     _retriedFromZeroOn416 = true;
                     Log.Write("VLC seek returned HTTP 416 at " + offset + " (length=" + _length + "); retrying from byte 0 once");
-                    OpenAt(0);
+                    OpenAt(0, targetSlot);
                     return true;
                 }
             }
@@ -452,7 +419,7 @@ namespace Nuvio.Playback
                     }
                 }
                 _lastSeekFailTicks = now.Ticks;
-                if (_body != null)
+                if (_slots[_activeSlot].Body != null)
                 {
                     Log.Write("Seek to " + offset + " failed, keeping previous body at " + _position);
                 }
@@ -464,12 +431,69 @@ namespace Nuvio.Playback
             }
         }
 
+        private bool TrySkipForwardOnSlot(int slotIndex, ulong targetOffset)
+        {
+            var slot = _slots[slotIndex];
+            var body = slot.Body;
+            if (body == null || slot.AtEof) return false;
+            SetInputOp("SeekSkip");
+            try
+            {
+                while (slot.Position < targetOffset)
+                {
+                    if (_aborted) return false;
+                    var toRead = (int)Math.Min((ulong)_buffer.Length, targetOffset - slot.Position);
+                    var readTask = body.ReadAsync(_buffer, 0, toRead, _cts.Token);
+                    var read = WaitBounded(readTask, "SeekSkip", slot.Position);
+                    if (read <= 0)
+                    {
+                        slot.AtEof = true;
+                        return false;
+                    }
+                    slot.Position += (ulong)read;
+                }
+                _activeSlot = slotIndex;
+                _position = targetOffset;
+                slot.LastUsedTicks = DateTime.UtcNow.Ticks;
+                _dead = false;
+                _retriedRead = false;
+                _zeroYieldEofResumes = 0;
+                return true;
+            }
+            catch (Exception)
+            {
+                lock (_sync)
+                {
+                    CloseSlot(slot);
+                }
+                return false;
+            }
+            finally
+            {
+                SetInputOp("Idle");
+            }
+        }
+
+        private int SelectSlotForOpen()
+        {
+            for (var i = 0; i < MaxStreamSlots; i++)
+            {
+                if (_slots[i].Body == null || _slots[i].AtEof) return i;
+            }
+            var lru = 0;
+            for (var i = 1; i < MaxStreamSlots; i++)
+            {
+                if (_slots[i].LastUsedTicks < _slots[lru].LastUsedTicks) lru = i;
+            }
+            return lru;
+        }
+
         public override void Close()
         {
             Interlocked.Increment(ref _closeCount);
             lock (_sync)
             {
-                CloseResponse();
+                CloseAllSlots();
                 if (_cts != null)
                 {
                     _cts.Dispose();
@@ -478,12 +502,10 @@ namespace Nuvio.Playback
             }
         }
 
-        private void OpenAt(ulong offset)
+        private void OpenAt(ulong offset, int targetSlot)
         {
             lock (_sync)
             {
-                // Swap on success only: the previous body stays alive if any
-                // step below throws, so a failed seek no longer kills the input.
                 if (_aborted)
                 {
                     throw new OperationCanceledException();
@@ -493,13 +515,6 @@ namespace Nuvio.Playback
             SetInputOp("OpenAt");
             try
             {
-                // 428/403 simple-UA fallback (see UserAgentFallback): a
-                // remembered host starts simple, overriding even a
-                // stream-supplied UA; otherwise one immediate retry with
-                // the simple UA, remembered only if that retry is not
-                // itself 428/403. This path's default UA is browser-like
-                // (DefaultUserAgent), so the rejection this guards
-                // against is real here even without supplied headers.
                 var requestHost = _uri.Host;
                 var useSimpleUserAgent = UserAgentFallback.IsRemembered(requestHost);
                 if (useSimpleUserAgent && !_loggedSimpleUserAgent)
@@ -530,10 +545,6 @@ namespace Nuvio.Playback
                 }
                 if (!response.IsSuccessStatusCode)
                 {
-                    // 6.1b: tell a 416 apart from any other failure before
-                    // the status text is lost: Seek retries a 416 from byte
-                    // 0 once, other statuses fail as before. The integer
-                    // comparison avoids depending on the WinRT enum member.
                     var statusCode = (int)response.StatusCode;
                     var status = statusCode + " " + response.ReasonPhrase;
                     response.Dispose();
@@ -544,22 +555,11 @@ namespace Nuvio.Playback
                     throw new IOException("HTTP " + status);
                 }
 
-                // Keep using the address the redirects led to, so seeks skip the addon's redirect.
                 if (response.RequestMessage != null && response.RequestMessage.RequestUri != null)
                 {
                     _uri = response.RequestMessage.RequestUri;
                 }
                 var range = response.Content.Headers.ContentRange;
-                // Instrumentation only, log-and-allow: record what the
-                // server says the body covers (WinRT names:
-                // FirstBytePosition/LastBytePosition/Length, all
-                // Nullable<ulong> per Microsoft Learn) against the
-                // requested offset. A capped window (last byte well
-                // before Length-1) or a misaligned first byte would
-                // otherwise be invisible until the body EOFs early.
-                // Mismatches log every time; normal opens throttle to
-                // one line per 30s so demux seek-scatter cannot flood.
-                // Host and byte offsets only, never the URL.
                 if (range != null || response.StatusCode == HttpStatusCode.PartialContent)
                 {
                     ulong? rangeFrom = range == null ? null : range.FirstBytePosition;
@@ -615,13 +615,17 @@ namespace Nuvio.Playback
                         response.Dispose();
                         throw new OperationCanceledException();
                     }
-                    CloseResponse();
-                    _response = response;
-                    _body = body;
+                    var slot = _slots[targetSlot];
+                    CloseSlot(slot);
+                    slot.Response = response;
+                    slot.Body = body;
+                    slot.Position = offset;
+                    slot.AtEof = false;
+                    slot.LastUsedTicks = DateTime.UtcNow.Ticks;
+                    _activeSlot = targetSlot;
                     _position = offset;
                     _dead = false;
                     _retriedRead = false;
-                    _bodyAtEof = false;
                     _zeroYieldEofResumes = 0;
                 }
             }
@@ -631,9 +635,6 @@ namespace Nuvio.Playback
             }
         }
 
-        // One GET for OpenAt. With useSimpleUserAgent the stream's own
-        // User-Agent header (if any) is dropped and the simple UA sent
-        // instead; every other header is sent exactly as before.
         private HttpResponseMessage SendOpenRequest(ulong offset, bool useSimpleUserAgent)
         {
             var request = new HttpRequestMessage(HttpMethod.Get, _uri);
@@ -667,8 +668,6 @@ namespace Nuvio.Playback
             return WaitBounded(sendTask, "OpenAt", offset);
         }
 
-        // True when retrying with the simple UA would resend the exact UA
-        // the stream already supplied, so the retry could not help.
         private bool SuppliedUserAgentIsSimple()
         {
             foreach (var header in _headers)
@@ -683,38 +682,32 @@ namespace Nuvio.Playback
             return false;
         }
 
-        // Host that actually answered, after redirects (Microsoft Learn:
-        // Windows.Web.Http HttpResponseMessage.RequestMessage points at
-        // the final request message). Host only, never the full URL.
         private static string FinalHost(HttpResponseMessage response)
         {
             var requestUri = response.RequestMessage == null ? null : response.RequestMessage.RequestUri;
             return requestUri == null ? null : requestUri.Host;
         }
 
-        private void CloseResponse()
+        private static void CloseSlot(StreamSlot slot)
         {
-            _body?.Dispose();
-            _body = null;
-            _response?.Dispose();
-            _response = null;
+            if (slot == null) return;
+            try { slot.Body?.Dispose(); } catch { }
+            slot.Body = null;
+            try { slot.Response?.Dispose(); } catch { }
+            slot.Response = null;
+            slot.AtEof = false;
         }
 
-        /// <summary>Waits for one network step with a hard 15s bound: the
-        /// input thread is freed at the timeout even if the WinRT stack
-        /// ignores the cancellation request. The bound delay also carries
-        /// the abort token, so Abort() frees the input thread at once
-        /// even when the WinRT task itself ignores cancellation and
-        /// never completes. A late result is disposed so no socket
-        /// leaks. A cancelled wait (Abort() fired) is reported as an
-        /// OperationCanceledException, as before.</summary>
+        private void CloseAllSlots()
+        {
+            for (var i = 0; i < MaxStreamSlots; i++)
+            {
+                CloseSlot(_slots[i]);
+            }
+        }
+
         private T WaitBounded<T>(Task<T> task, string op, ulong position)
         {
-            // Capture the source at entry: Close() disposes it and nulls
-            // the field, and reading Token from a disposed source
-            // throws, so both the capture and the token read are
-            // guarded. With no usable source the wait is timeout-only,
-            // exactly as before.
             var cts = _cts;
             Task bound;
             try
@@ -761,9 +754,6 @@ namespace Nuvio.Playback
             return task.GetAwaiter().GetResult();
         }
 
-        // A wait that ended by timeout or abort leaves the network task
-        // running; dispose its result if it ever arrives so no socket
-        // leaks.
         private static void DisposeLateResult<T>(Task<T> task)
         {
             var ignored = task.ContinueWith(t =>
@@ -816,7 +806,6 @@ namespace Nuvio.Playback
         private static HttpClient CreateClient()
         {
             var filter = new HttpBaseProtocolFilter { AllowAutoRedirect = true, AutomaticDecompression = false };
-            // Don't let Windows cache gigabytes of video.
             filter.CacheControl.ReadBehavior = HttpCacheReadBehavior.NoCache;
             filter.CacheControl.WriteBehavior = HttpCacheWriteBehavior.NoCache;
             return new HttpClient(filter);

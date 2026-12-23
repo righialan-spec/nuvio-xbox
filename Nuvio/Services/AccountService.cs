@@ -96,6 +96,7 @@ namespace Nuvio.Services
         private readonly StremioService _stremio;
         private readonly LibraryService _library;
         private readonly ProgressService _progress;
+        private readonly Windows.UI.Core.CoreDispatcher _dispatcher;
 
         private readonly object _syncLock = new object();
         private readonly SemaphoreSlim _refreshLock = new SemaphoreSlim(1, 1);
@@ -130,6 +131,7 @@ namespace Nuvio.Services
             _stremio = stremio ?? throw new ArgumentNullException(nameof(stremio));
             _library = library ?? throw new ArgumentNullException(nameof(library));
             _progress = progress ?? throw new ArgumentNullException(nameof(progress));
+            _dispatcher = Windows.UI.Xaml.Window.Current != null ? Windows.UI.Xaml.Window.Current.Dispatcher : null;
         }
 
         public static NuvioServerConfig OfficialServer()
@@ -688,7 +690,7 @@ namespace Nuvio.Services
                         var enabled = JsonHelpers.GetBool(row, "enabled") ?? true;
                         entries.Add(new KeyValuePair<string, bool>(url, enabled));
                     }
-                    if (entries.Count > 0)
+                    if (entries.Count > 0 && !AddonsMatch(_stremio.ListAddons(), entries))
                     {
                         await _stremio.ReplaceAddonsAsync(entries).ConfigureAwait(false);
                     }
@@ -724,8 +726,8 @@ namespace Nuvio.Services
             string cursorRpc,
             string deltaRpc,
             Func<int, Task<List<JsonObject>>> snapshotFn,
-            Action<List<JsonObject>> applySnapshot,
-            Action<List<JsonObject>, List<JsonObject>> applyDelta)
+            Func<List<JsonObject>, Task> applySnapshot,
+            Func<List<JsonObject>, List<JsonObject>, Task> applyDelta)
         {
             try
             {
@@ -763,14 +765,14 @@ namespace Nuvio.Services
             int profile,
             string cursorRpc,
             Func<int, Task<List<JsonObject>>> snapshotFn,
-            Action<List<JsonObject>> applySnapshot)
+            Func<List<JsonObject>, Task> applySnapshot)
         {
             var p = new JsonObject();
             p.SetNamedValue("p_profile_id", JsonHelpers.CreateNumber(profile));
             var cursorVal = await RpcAsync(cursorRpc, p).ConfigureAwait(false);
             var cursor = JsonHelpers.GetLong(cursorVal) ?? 0;
             var rows = await snapshotFn(profile).ConfigureAwait(false);
-            applySnapshot(rows);
+            await applySnapshot(rows).ConfigureAwait(false);
             return cursor;
         }
 
@@ -778,7 +780,7 @@ namespace Nuvio.Services
             int profile,
             string deltaRpc,
             long since,
-            Action<List<JsonObject>, List<JsonObject>> applyDelta)
+            Func<List<JsonObject>, List<JsonObject>, Task> applyDelta)
         {
             var cursor = since;
             for (var page = 0; page < 40; page++)
@@ -799,7 +801,7 @@ namespace Nuvio.Services
                     var eventId = JsonHelpers.GetLong(row, "event_id") ?? 0;
                     if (eventId > cursor) cursor = eventId;
                 }
-                applyDelta(upserts, deletes);
+                await applyDelta(upserts, deletes).ConfigureAwait(false);
                 if (rows.Count < PageSize) break;
             }
             return cursor;
@@ -844,7 +846,7 @@ namespace Nuvio.Services
             return all;
         }
 
-        private void ApplyLibrarySnapshot(List<JsonObject> rows)
+        private Task ApplyLibrarySnapshot(List<JsonObject> rows)
         {
             var list = new List<LibraryItem>();
             foreach (var row in rows)
@@ -852,31 +854,34 @@ namespace Nuvio.Services
                 var item = LibraryFromRow(row);
                 if (item != null) list.Add(item);
             }
-            _library.ReplaceLibrary(list);
+            return RunOnUiAsync(() => _library.ReplaceLibrary(list));
         }
 
-        private void ApplyLibraryDelta(List<JsonObject> upserts, List<JsonObject> deletes)
+        private Task ApplyLibraryDelta(List<JsonObject> upserts, List<JsonObject> deletes)
         {
-            var map = _library.LibraryItems().ToDictionary(i => i.Id);
-            foreach (var row in upserts)
+            return RunOnUiAsync(() =>
             {
-                var item = LibraryFromRow(row);
-                if (item != null) map[item.Id] = item;
-            }
-            foreach (var row in deletes)
-            {
-                var id = JsonHelpers.GetString(row, "content_id");
-                if (!string.IsNullOrEmpty(id)) map.Remove(id);
-            }
-            _library.ReplaceLibrary(map.Values);
+                var map = _library.LibraryItems().ToDictionary(i => i.Id);
+                foreach (var row in upserts)
+                {
+                    var item = LibraryFromRow(row);
+                    if (item != null) map[item.Id] = item;
+                }
+                foreach (var row in deletes)
+                {
+                    var id = JsonHelpers.GetString(row, "content_id");
+                    if (!string.IsNullOrEmpty(id)) map.Remove(id);
+                }
+                _library.ReplaceLibrary(map.Values);
+            });
         }
 
-        private void ApplyProgressSnapshot(List<JsonObject> rows)
+        private Task ApplyProgressSnapshot(List<JsonObject> rows)
         {
-            MergeProgress(rows, null);
+            return RunOnUiAsync(() => MergeProgress(rows, null));
         }
 
-        private void ApplyProgressDelta(List<JsonObject> upserts, List<JsonObject> deletes)
+        private Task ApplyProgressDelta(List<JsonObject> upserts, List<JsonObject> deletes)
         {
             var deletedKeys = new List<string>();
             foreach (var row in deletes)
@@ -884,7 +889,7 @@ namespace Nuvio.Services
                 var key = JsonHelpers.GetString(row, "progress_key");
                 if (!string.IsNullOrEmpty(key)) deletedKeys.Add(key);
             }
-            MergeProgress(upserts, deletedKeys);
+            return RunOnUiAsync(() => MergeProgress(upserts, deletedKeys));
         }
 
         private void MergeProgress(List<JsonObject> rows, List<string> deletedKeys)
@@ -920,14 +925,51 @@ namespace Nuvio.Services
             _progress.ReplaceProgress(local.Values);
         }
 
-        private void ApplyWatchedSnapshot(List<JsonObject> rows)
+        private Task ApplyWatchedSnapshot(List<JsonObject> rows)
         {
-            MergeWatched(rows, null);
+            return RunOnUiAsync(() => MergeWatched(rows, null));
         }
 
-        private void ApplyWatchedDelta(List<JsonObject> upserts, List<JsonObject> deletes)
+        private Task ApplyWatchedDelta(List<JsonObject> upserts, List<JsonObject> deletes)
         {
-            MergeWatched(upserts, deletes);
+            return RunOnUiAsync(() => MergeWatched(upserts, deletes));
+        }
+
+        private async Task RunOnUiAsync(Action action)
+        {
+            if (_dispatcher == null || _dispatcher.HasThreadAccess)
+            {
+                action();
+                return;
+            }
+            var tcs = new TaskCompletionSource<bool>();
+            await _dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }).AsTask().ConfigureAwait(false);
+            await tcs.Task.ConfigureAwait(false);
+        }
+
+        private static bool AddonsMatch(IReadOnlyList<Addon> current, List<KeyValuePair<string, bool>> incoming)
+        {
+            if (current == null || current.Count != incoming.Count) return false;
+            for (var i = 0; i < incoming.Count; i++)
+            {
+                string normalized;
+                try { normalized = StremioService.NormalizeAddonUrl(incoming[i].Key); }
+                catch { normalized = incoming[i].Key; }
+                if (!string.Equals(current[i].TransportUrl, normalized, StringComparison.OrdinalIgnoreCase)) return false;
+                if ((current[i].Enabled != false) != incoming[i].Value) return false;
+            }
+            return true;
         }
 
         private void MergeWatched(List<JsonObject> rows, List<JsonObject> deletes)
